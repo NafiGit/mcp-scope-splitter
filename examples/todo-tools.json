@@ -1,0 +1,27 @@
+{
+  "tools": [
+    {
+      "name": "list_todos",
+      "description": "List all to-dos.",
+      "annotations": {"readOnlyHint": true},
+      "inputSchema": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "create_todo",
+      "description": "Create a new to-do.",
+      "annotations": {"readOnlyHint": false, "destructiveHint": false},
+      "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}
+    },
+    {
+      "name": "complete_todo",
+      "description": "Mark a to-do as done.",
+      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+    },
+    {
+      "name": "delete_todo",
+      "description": "Permanently delete a to-do.",
+      "annotations": {"destructiveHint": true},
+      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+    }
+  ]
+}
