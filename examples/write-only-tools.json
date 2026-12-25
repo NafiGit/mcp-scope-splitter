@@ -1,0 +1,15 @@
+{
+  "tools": [
+    {
+      "name": "create_todo",
+      "description": "Create a new to-do.",
+      "annotations": {"readOnlyHint": false, "destructiveHint": false},
+      "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}
+    },
+    {
+      "name": "complete_todo",
+      "description": "Mark a to-do as done.",
+      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+    }
+  ]
+}
