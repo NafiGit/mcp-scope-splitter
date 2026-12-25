@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>MCP Scope Splitter</title>
+<style>
+  :root { --bg:#0d0c0a; --panel:#17150f; --line:#3a331f; --gold:#d8b24a; --text:#ece6d6; --muted:#a59c84; --red:#ef7b6c; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width:920px; margin:0 auto; padding:24px 16px 48px; }
+  h1, h2 { color:var(--gold); margin:0 0 8px; }
+  h2 { font-size:16px; }
+  p { color:var(--muted); margin:0 0 12px; }
+  .badge { display:inline-block; border:1px solid var(--gold); color:var(--gold); border-radius:4px; padding:2px 8px; font-size:12px; }
+  textarea { width:100%; height:260px; margin:8px 0; padding:12px; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; font:13px/1.45 ui-monospace, monospace; }
+  button { background:var(--gold); color:#17130a; border:0; border-radius:6px; padding:10px 28px; font-weight:700; cursor:pointer; }
+  .grid { display:grid; gap:12px; margin:16px 0; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); }
+  .split { grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; min-width:0; }
+  .count b { display:block; font-size:28px; color:var(--gold); }
+  ul { margin:0; padding:0; list-style:none; }
+  li { padding:6px 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+  li:first-child { border-top:0; }
+  small { color:var(--muted); display:block; }
+  .tag { font-size:11px; text-transform:uppercase; border:1px solid var(--line); border-radius:4px; padding:0 6px; margin-right:8px; }
+  .destructive, .unknown, .warn { color:var(--red); }
+  #error { color:var(--red); margin-top:12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>MCP Scope Splitter</h1>
+  <p>Split MCP tools by permission: a write-only capture server, and a full local server. Everything runs in this page; nothing is uploaded.</p>
+  <span class="badge">DEMO DATA: the prefilled to-do server is made up. Paste your own tools/list JSON.</span>
+  <textarea id="input" spellcheck="false" aria-label="Tools JSON">{"tools": [
+  {"name": "list_todos", "description": "List all to-dos.", "annotations": {"readOnlyHint": true}},
+  {"name": "create_todo", "description": "Create a new to-do.", "annotations": {"readOnlyHint": false, "destructiveHint": false}},
+  {"name": "complete_todo", "description": "Mark a to-do as done."},
+  {"name": "delete_todo", "description": "Permanently delete a to-do.", "annotations": {"destructiveHint": true}}
+]}</textarea>
+  <button id="audit" type="button">Audit</button>
+  <div id="error" role="alert"></div>
+  <section id="results" hidden aria-live="polite">
+    <div class="grid" id="counts"></div>
+    <div class="card"><h2>Warnings</h2><ul id="warnings"></ul></div>
+    <div class="grid split">
+      <div class="card"><h2>Write-only capture server</h2><p>Write tools only. No read, no destructive.</p><ul id="writeOnly"></ul></div>
+      <div class="card"><h2>Full local server</h2><p>All tools. Keep it on your own machine.</p><ul id="full"></ul></div>
+    </div>
+  </section>
+</main>
+
+<script id="logic">
+// Same rules as mcp_scope_splitter.py; change both together.
+const CLASSES = ["read", "write", "destructive", "unknown"];
+const VERBS = {
+  read: ["get", "list", "search", "read", "query", "fetch"],
+  write: ["create", "add", "update", "edit", "move", "schedule", "complete", "send"],
+  destructive: ["delete", "remove", "drop", "purge"],
+};
+const NAME_VERBS = new Map();
+const DESCRIPTION_VERBS = new Map();
+const PLURALS = { search: "searches", fetch: "fetches", query: "queries" };
+for (const [kind, verbs] of Object.entries(VERBS)) {
+  for (const verb of verbs) {
+    NAME_VERBS.set(verb, kind);
+    DESCRIPTION_VERBS.set(verb, kind);
+    DESCRIPTION_VERBS.set(PLURALS[verb] || verb + "s", kind);
+  }
+}
+const AMBIGUOUS_AFTER_WRITE = ["get", "fetch", "read"];
+const AMBIGUOUS_AFTER_READ = ["create", "add", "update", "send", "complete"];
+const HINTS = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
+const JOINERS = ["and", "or", "then"];
+
+function nameTokens(name) {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function inferFromName(tokens) {
+  const found = tokens
+    .map((token, index) => ({ token, index, kind: NAME_VERBS.get(token) }))
+    .filter((item) => item.kind);
+  if (!found.length) return null;
+  const bad = found.find((item) => item.kind === "destructive");
+  if (bad) return ["destructive", `name contains '${bad.token}'`];
+  const { index, token, kind } = found[0];
+  if (new Set(found.map((item) => item.kind)).size > 1) {
+    const last = tokens[tokens.length - 1];
+    const compound = tokens.some((t) => JOINERS.includes(t));
+    const contradicted =
+      (kind === "write" && AMBIGUOUS_AFTER_WRITE.includes(last)) ||
+      (kind === "read" && AMBIGUOUS_AFTER_READ.includes(last));
+    if (compound || index > 0 || contradicted) return ["unknown", "name has both read and write verbs"];
+  }
+  return [kind, `name verb '${token}'`];
+}
+
+function infer(name, description) {
+  const words = description.toLowerCase().match(/[a-z]+/g) || [];
+  const first = words.find((w) => !(w.endsWith("ly") && w !== "apply" && w !== "reply")) || "";
+  const firstKind = DESCRIPTION_VERBS.get(first);
+  const joined = new Set(
+    words.slice(1).filter((_, i) => JOINERS.includes(words[i])).map((w) => DESCRIPTION_VERBS.get(w))
+  );
+  const [kind, reason] =
+    inferFromName(nameTokens(name)) ||
+    (firstKind ? [firstKind, `description starts with '${first}'`] : ["unknown", "no recognised verb"]);
+  if (kind === "destructive") return [kind, reason];
+  if (firstKind === "destructive" || joined.has("destructive"))
+    return ["destructive", "description says it deletes or removes"];
+  if ((kind === "read" && (firstKind === "write" || joined.has("write"))) ||
+      (kind === "write" && firstKind === "read"))
+    return ["unknown", "name and description disagree on read or write"];
+  return [kind, reason];
+}
+
+function classify(tool) {
+  const hints = tool.annotations || {};
+  const readOnly = hints.readOnlyHint;
+  const destructive = hints.destructiveHint;
+  if (destructive === true) return ["destructive", "annotation destructiveHint=true"];
+  if (readOnly === true) return ["read", "annotation readOnlyHint=true"];
+  if (destructive === false) {
+    if (readOnly === false) return ["write", "annotations readOnlyHint=false, destructiveHint=false"];
+    const [kind, reason] = infer(tool.name, tool.description || "");
+    return kind === "destructive" ? ["write", "annotation destructiveHint=false"] : [kind, reason];
+  }
+  const [kind, reason] = infer(tool.name, tool.description || "");
+  if (readOnly === false && kind !== "write" && kind !== "destructive")
+    return ["unknown", "readOnlyHint=false, but cannot tell whether it is destructive"];
+  return [kind, reason];
+}
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+function extractTools(data) {
+  let paginated = false;
+  if (isObject(data)) {
+    if (isObject(data.result)) data = data.result;
+    paginated = Boolean(data.nextCursor);
+    data = data.tools;
+  }
+  if (!Array.isArray(data)) throw new Error('expected a JSON list of tools or an object with a "tools" list');
+  const seen = new Set();
+  data.forEach((tool, i) => {
+    const n = i + 1;
+    if (!isObject(tool)) throw new Error(`tool #${n} is not an object`);
+    if (typeof tool.name !== "string" || !tool.name.trim()) throw new Error(`tool #${n} needs a non-empty string "name"`);
+    if (seen.has(tool.name)) throw new Error(`duplicate tool name: ${tool.name}`);
+    seen.add(tool.name);
+    if (tool.description != null && typeof tool.description !== "string")
+      throw new Error(`tool #${n}: "description" must be a string`);
+    const hints = tool.annotations;
+    if (hints != null && !isObject(hints)) throw new Error(`tool #${n}: "annotations" must be an object`);
+    for (const hint of HINTS)
+      if (hints && Object.hasOwn(hints, hint) && typeof hints[hint] !== "boolean")
+        throw new Error(`tool #${n}: ${hint} must be true or false`);
+  });
+  return [data, paginated];
+}
+
+function audit(data) {
+  const [tools, paginated] = extractTools(data);
+  const results = tools.map((tool) => {
+    const [classification, reason] = classify(tool);
+    return { name: tool.name, classification, reason };
+  });
+  const names = {};
+  const counts = {};
+  for (const kind of CLASSES) {
+    names[kind] = results.filter((r) => r.classification === kind).map((r) => r.name);
+    counts[kind] = names[kind].length;
+  }
+  counts.total = results.length;
+  const mixed = Boolean(names.read.length && (names.write.length || names.destructive.length));
+  const warnings = [];
+  const warn = (code, message) => warnings.push({ code, message });
+  if (mixed) warn("mixed_access", "One server mixes read with write or destructive tools. Split it.");
+  if (names.destructive.length) warn("destructive_tools", "Destructive tools: " + names.destructive.join(", "));
+  if (names.unknown.length)
+    warn("unknown_tools", "Unknown tools, review by hand (not assumed safe): " + names.unknown.join(", "));
+  if (paginated) warn("partial_list", "Input has nextCursor: this is only one page of the server's tools.");
+  return {
+    counts,
+    mixed_access: mixed,
+    tools: results,
+    proposals: { write_only: { tools: names.write }, full: { tools: results.map((r) => r.name) } },
+    warnings,
+  };
+}
+</script>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+// textContent only: tool names and descriptions are untrusted.
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function fill(id, items, render) {
+  $(id).replaceChildren(...(items.length ? items.map(render) : [el("li", "(none)")]));
+}
+
+function toolRow(tool) {
+  const li = el("li", "");
+  li.append(el("span", tool.classification, "tag " + tool.classification), el("span", tool.name), el("small", tool.reason));
+  return li;
+}
+
+$("audit").addEventListener("click", () => {
+  $("error").textContent = "";
+  $("results").hidden = true;
+  let report;
+  try {
+    report = audit(JSON.parse($("input").value));
+  } catch (error) {
+    $("error").textContent = "Error: " + error.message;
+    return;
+  }
+  $("counts").replaceChildren(...[...CLASSES, "total"].map((kind) => {
+    const card = el("div", "", "card count");
+    card.append(el("b", report.counts[kind]), el("span", kind));
+    return card;
+  }));
+  fill("warnings", report.warnings, (w) => el("li", w.message, "warn"));
+  const byName = new Map(report.tools.map((t) => [t.name, t]));
+  fill("writeOnly", report.proposals.write_only.tools, (n) => toolRow(byName.get(n)));
+  fill("full", report.proposals.full.tools, (n) => toolRow(byName.get(n)));
+  $("results").hidden = false;
+});
+
+// An edited input makes the old report stale.
+$("input").addEventListener("input", () => { $("results").hidden = true; });
+</script>
+</body>
+</html>
